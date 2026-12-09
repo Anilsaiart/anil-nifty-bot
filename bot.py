@@ -7,7 +7,7 @@ import os
 import datetime as dt
 from zoneinfo import ZoneInfo
 
-from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup,
+from telegram import (Update, ReplyKeyboardRemove, InlineKeyboardButton, InlineKeyboardMarkup,
                       BotCommand, MenuButtonCommands)
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ContextTypes, filters)
@@ -27,11 +27,8 @@ log = logging.getLogger("bot")
 BTN_NIFTY, BTN_BANK = "\U0001F4C8 Nifty Haal", "\U0001F3E6 Bank Nifty Haal"
 BTN_REPORT, BTN_WALLET, BTN_TRADES = "\U0001F4CA Live Report", "\U0001F4B0 Wallet Status", "\U0001F4DC Aaj ke Trades"
 BTN_STOP, BTN_RESUME = "\u26D4 Stop All", "\u25B6\ufe0f Resume"
-# Dibbe (keyboard icon) pe tap -> khulega, option chuno -> band. Saath mein ☰ Menu.
-KEYBOARD = ReplyKeyboardMarkup([[BTN_NIFTY, BTN_BANK], [BTN_REPORT, BTN_WALLET], [BTN_TRADES],
-                                [BTN_STOP, BTN_RESUME]],
-                               resize_keyboard=True, one_time_keyboard=True, is_persistent=False,
-                               input_field_placeholder="Dibbe pe tap karke option chuniye")
+# Neeche ka custom keyboard PURI TARAH hata diya. Sab options sirf ☰ Menu (/commands) mein.
+KEYBOARD = ReplyKeyboardRemove()
 MENU = [("nifty", BTN_NIFTY), ("banknifty", BTN_BANK), ("report", BTN_REPORT), ("wallet", BTN_WALLET),
         ("trades", BTN_TRADES), ("stop", BTN_STOP), ("resume", BTN_RESUME)]
 CMD_TO_BTN = dict(MENU)
@@ -53,7 +50,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"\U0001F916 Anil Paper Trading Bot v2 ({st}) - sirf PAPER TRADING.\n"
         "5 strategies (Scalping 5m, Momentum 5m, Pullback 10m, ORB 15m, Hedged Spread 15m), har ek \u20b950,000.\n"
-        "Options: dibbe wala icon ya \u2630 Menu.", reply_markup=KEYBOARD)
+        "Saare options: text box ke paas \u2630 Menu button.", reply_markup=KEYBOARD)
 
 
 async def reply_status(update: Update, key):
@@ -96,13 +93,13 @@ async def handle(update: Update, t):
         await r("Sab open paper positions band karke trading pause karein?", reply_markup=InlineKeyboardMarkup(kb))
     elif t == BTN_RESUME:
         P.set_paused(False)
-        await r("\u25B6\ufe0f Trading dobara chalu.", reply_markup=KEYBOARD)
+        await r("\u25B6\ufe0f Trading dobara chalu.")
     else:
         key = ST.detect(t)
         if key:
             await reply_status(update, key)
         else:
-            await r("Nifty ya Bank Nifty ka haal poochiye, ya dibbe / \u2630 Menu se option chuniye.",
+            await r("Nifty ya Bank Nifty ka haal poochiye, ya \u2630 Menu se option chuniye.",
                     reply_markup=KEYBOARD)
 
 

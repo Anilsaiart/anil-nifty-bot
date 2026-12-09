@@ -1,59 +1,28 @@
-ANIL NIFTY PAPER BOT - CHALANE KA TARIKA
-=========================================
-Ye bot sirf PAPER TRADING karta hai. Koi asli order nahi jata, koi broker nahi chahiye.
+ANIL PAPER TRADING BOT v2  (sirf PAPER TRADING, koi asli order nahi)
+==================================================================
+Strategies (har ek ka alag Rs 50,000 virtual wallet):
+  1. Scalping 5m   : VWAP + EMA 9/21 crossover + RSI 55/45     SL 15 / T1 22 / T2 35
+  2. Momentum 5m   : Bollinger band breakout + RSI 60/40        SL 25 / T1 50 / T2 80
+  3. Pullback 10m  : EMA 20/50 trend + pullback + MACD          SL 30 / T1 60 / T2 90
+  4. ORB Trend 15m : pehli 15 min candle ka high/low breakout    SL 35 / T1 75 / T2 120
+  T1 pe SL cost pe, 3:15 auto square-off, 9:25 se pehle aur 12:30-1:30 entry nahi.
+  Premium estimate: spot ka 0.6%, delta 0.5 (asli option price nahi). Charges nahi kaate.
 
-STEP 1: Naya Telegram bot banaiye
-  1. Telegram pe @BotFather kholiye, /newbot bhejiye, naam dijiye.
-  2. Wo ek TOKEN dega (jaise 712345:AAH...). Ise kisi ko mat bhejiye.
-  3. @userinfobot ko /start bhejiye, wo aapka chat ID dega (ek number).
+Files: bot.py (Telegram + schedule), paper_trading_bot.py (strategies), config.py (settings),
+       cloud.py (Render), status.py/data.py/indicators.py/options.py (Nifty Haal button).
 
-STEP 2: config.py file kholiye aur bhariye
-  BOT_TOKEN = "aapka token"
-  ALLOWED_CHAT_ID = aapka chat id number
-  LOT_SIZE = NSE ki website pe Nifty ka current lot size check karke daaliye.
+Telegram options: chat box ke paas dibbe wala icon ya ☰ Menu:
+  /nifty /banknifty /report /wallet /trades /stop /resume   (+ /reset_all = sab wallet 50,000)
+Reports: Daily 3:30 (Mon-Fri), Weekly Friday 4:00, Monthly aakhri din 4:30.
 
-STEP 3: Computer / phone pe chalaiye
-  Zaroori: bot ghar ya dukaan ke Indian internet se chalaiye. NSE ki website
-  foreign / cloud server ko aksar block karti hai, tab OI data nahi milega.
+PC pe chalana:
+  1. .env.example ko copy karke ".env" banaiye, BOT_TOKEN aur CHAT_ID bhariye.
+  2. pip install -r requirements.txt
+  3. python bot.py
 
-  (A) Windows PC / Laptop:
-     1. python.org se Python 3.11 install karein ("Add to PATH" tick karein).
-     2. Is folder mein Command Prompt kholiye.
-     3. pip install -r requirements.txt
-     4. python bot.py
-     PC 9:10 AM se 3:45 PM tak on rehna chahiye, sleep mode band rakhiye.
-
-  (B) Android phone (Termux app, F-Droid se):
-     pkg install python
-     pip install -r requirements.txt
-     python bot.py
-     (Purana phone charger pe laga ke chhod sakte hain. Battery saver se Termux ko hata dein.)
-
-STEP 4: Telegram pe bot ko /start bhejiye
-  Neeche buttons aayenge:
-  - Nifty Haal / Bank Nifty Haal : ek click mein live price, 5m/15m/1h trend,
-    ADX, RSI, VWAP, India VIX aur ATM CE/PE premium
-    (ya /nifty, /banknifty likhiye, ya "Nifty ka kya haal hai?" jaisa message bhejiye)
-  - Strategy Mode : S1 / S2 / S3 / Parallel (default Parallel = teeno ek saath)
-  - Live Report   : is mahine ka side-by-side result
-  - Wallet Status : teeno wallet ka balance + open position
-  - Aaj ke Trades
-  - Stop All      : sab position band + trading pause
-  /reset S1  : kisi ek strategy ka wallet wapas 50,000
-
-AUTOMATIC REPORTS
-  Daily 3:35 PM, Weekly har Friday 3:40 PM, Monthly mahine ke last trading day 3:40 PM.
-
-DATA KAHAN SE AATA HAI (sab free)
-  - Nifty 5m/15m/1h candles aur India VIX: Yahoo Finance (kabhi kabhi 1-2 min late)
-  - Option chain (premium, OI, PCR) aur Nifty Futures volume: NSE website
-  - NSE data na mile to premium Black-Scholes se estimate hota hai (message mein likha aayega)
-    aur Strategy 2 us waqt trade nahi leti.
-
-DHYAN DEIN
-  - Futures volume NSE se har 5 min record hota hai. Strategy 1 ka volume filter
-    20 bars (~1h40m market time) jama hone ke baad hi chalega. Bot pehle din jaldi chalu karein.
-  - Har signal aur skip ka reason logs/signals.log mein milega.
-  - Holiday list config.py mein NSE_HOLIDAYS mein update karte rahein.
-  - Charges, STT, lot size config.py mein hain. NSE/SEBI badle to wahan badal dein.
-  - Kam se kam 1-2 mahina paper result dekhkar hi asli paisa lagane ka sochein.
+24x7 FREE (abhi yahi chal raha hai): Render free Web Service (Singapore), GitHub repo se.
+  Environment Variables: BOT_TOKEN, ALLOWED_CHAT_ID, TZ=Asia/Kolkata.
+  Bot khud har 10 min apne aap ko ping karta hai taki so na jaye.
+  Wallet ka backup Telegram chat mein pinned file ban kar rehta hai (delete mat karein).
+  Note: Render "Background Worker" free nahi hai, Railway ka free plan bhi trial hai.
+  Isliye Web Service + health page wala tareeka rakha hai.

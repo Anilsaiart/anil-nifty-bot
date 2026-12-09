@@ -1,0 +1,379 @@
+"""
+Anil ki 4 indicator strategies (Nifty + Bank Nifty options, PAPER TRADING).
+Logic Anil ke diye code jaisa hai; chhote bug-fix comments mein "FIX" likhe hain.
+Ye file Telegram ko seedha message nahi bhejti: functions messages ki list lautate hain,
+bot.py unhe bhejta hai.
+"""
+import json
+import os
+import datetime as dt
+from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+
+import config as C
+
+IST = ZoneInfo("Asia/Kolkata")
+STRATEGIES = [
+    "Strat_1_Scalping_5m",
+    "Strat_2_Momentum_5m",
+    "Strat_3_Pullback_10m",
+    "Strat_4_ORB_Trend_15m",
+]
+TICKERS = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+
+
+def _t(s):
+    h, m = map(int, s.split(":"))
+    return dtime(h, m)
+
+
+def is_trading_day(d):
+    return d.weekday() < 5 and d.isoformat() not in C.NSE_HOLIDAYS
+
+
+# ==========================================
+# LEDGER
+# ==========================================
+def _new_strat():
+    return {"capital": C.INITIAL_CAPITAL, "daily_pnl": 0.0, "weekly_pnl": 0.0, "monthly_pnl": 0.0,
+            "total_trades": 0, "wins": 0, "losses": 0, "active_trade": None,
+            "day": "", "trades_today": 0, "last_signal": ""}
+
+
+def load_ledger():
+    if os.path.exists(C.LEDGER_FILE):
+        with open(C.LEDGER_FILE, "r", encoding="utf-8") as f:
+            led = json.load(f)
+    else:
+        led = {}
+    led.setdefault("strategies", {})
+    for s in STRATEGIES:
+        led["strategies"].setdefault(s, _new_strat())
+        for k, v in _new_strat().items():
+            led["strategies"][s].setdefault(k, v)
+    led.setdefault("log", [])
+    led.setdefault("paused", False)
+    return led
+
+
+def save_ledger(led):
+    led["log"] = led["log"][-300:]
+    with open(C.LEDGER_FILE, "w", encoding="utf-8") as f:
+        json.dump(led, f, indent=2, ensure_ascii=False)
+
+
+# ==========================================
+# DATA + INDICATORS
+# ==========================================
+def fetch_data(ticker, interval="5m", rng="5d"):
+    """Yahoo chart API (yfinance jaisa data, cloud pe zyada reliable). Last row = chalu candle."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(ticker)}"
+    r = requests.get(url, params={"interval": interval, "range": rng}, headers={"User-Agent": UA}, timeout=15)
+    r.raise_for_status()
+    res = r.json()["chart"]["result"][0]
+    q = res["indicators"]["quote"][0]
+    df = pd.DataFrame({"Open": q["open"], "High": q["high"], "Low": q["low"], "Close": q["close"],
+                       "Volume": q.get("volume") or [0] * len(res["timestamp"])},
+                      index=pd.to_datetime(res["timestamp"], unit="s", utc=True).tz_convert(IST))
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df["Volume"] = df["Volume"].fillna(0)
+    return df if len(df) else None
+
+
+def add_indicators(df):
+    df = df.copy()
+    df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
+    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
+    df["EMA21"] = df["Close"].ewm(span=21, adjust=False).mean()
+    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+
+    delta = df["Close"].diff()
+    gain = delta.where(delta > 0, 0).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+    rs = gain / loss
+    df["RSI"] = 100 - (100 / (1 + rs))
+
+    df["BB_Mid"] = df["Close"].rolling(window=20).mean()
+    df["BB_Std"] = df["Close"].rolling(window=20).std()
+    df["BB_Upper"] = df["BB_Mid"] + 2 * df["BB_Std"]
+    df["BB_Lower"] = df["BB_Mid"] - 2 * df["BB_Std"]
+
+    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
+    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
+    df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+
+    # VWAP. Index (^NSEI) ka volume Yahoo pe 0 aata hai, isliye ye asal mein
+    # din ka average typical price ban jaata hai (Anil ke code jaisa: 0 -> 1).
+    # FIX: groupby(...).replace() pandas mein error deta tha.
+    df["Date"] = df.index.date
+    vol = df["Volume"].replace(0, 1)
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3
+    df["VWAP"] = (tp * vol).groupby(df["Date"]).cumsum() / vol.groupby(df["Date"]).cumsum()
+    return df
+
+
+def resample(df, rule, offset=None):
+    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    return df.resample(rule, offset=offset).agg(agg).dropna()
+
+
+# ==========================================
+# PAPER TRADE
+# ==========================================
+def get_atm_strike(index_name, spot):
+    step = 50 if index_name == "NIFTY" else 100
+    return int(round(spot / step) * step)
+
+
+def enter_virtual_trade(led, strat, index_name, action, spot, sl, tp1, tp2, signal_key):
+    d = led["strategies"][strat]
+    if d["active_trade"] is not None:
+        return None
+    if d["last_signal"] == signal_key:          # FIX: SL ke baad usi candle pe dobara entry nahi
+        return None
+    if C.MAX_TRADES_PER_DAY and d["trades_today"] >= C.MAX_TRADES_PER_DAY:
+        return None
+
+    strike = get_atm_strike(index_name, spot)
+    opt_type = "CE" if "CE" in action else "PE"
+    est_premium = round(spot * 0.006, 2)
+    lot = C.LOT_SIZES[index_name]
+    lots = max(1, int(d["capital"] // (est_premium * lot)))
+    qty = lots * lot
+    now = datetime.now(IST)
+
+    trade = {"index": index_name, "strike": f"{strike} {opt_type}", "action": action,
+             "entry_spot": round(spot, 2), "entry_premium": est_premium,
+             "current_sl_premium": round(est_premium - sl, 2),
+             "tp1_premium": round(est_premium + tp1, 2), "tp2_premium": round(est_premium + tp2, 2),
+             "qty": qty, "tp1_hit": False, "entry_time": now.strftime("%I:%M %p")}
+    d["active_trade"] = trade
+    d["last_signal"] = signal_key
+    d["trades_today"] += 1
+    led["log"].append({"day": now.date().isoformat(), "strat": strat, "index": index_name,
+                       "strike": trade["strike"], "entry": est_premium, "time": trade["entry_time"],
+                       "exit": None, "pnl": None, "reason": "OPEN"})
+    return f"""🟢 <b>PAPER TRADE ENTRY | {strat}</b>
+
+📊 <b>Index:</b> {index_name} | <b>Action:</b> {action}
+🎯 <b>Strike:</b> <code>{trade['strike']}</code>
+📦 <b>Qty:</b> {qty} ({lots} Lots)
+💰 <b>Entry Premium (est.):</b> ₹{est_premium}
+
+🛑 <b>SL:</b> ₹{trade['current_sl_premium']} (-{sl} pts)
+🏆 <b>Target 1:</b> ₹{trade['tp1_premium']} (+{tp1} pts)
+🚀 <b>Target 2:</b> ₹{trade['tp2_premium']} (+{tp2} pts)
+💼 <b>Available Capital:</b> ₹{round(d['capital'], 2)}"""
+
+
+def _close(led, strat, trade, price, reason):
+    d = led["strategies"][strat]
+    pnl = round((price - trade["entry_premium"]) * trade["qty"], 2)
+    d["capital"] = round(d["capital"] + pnl, 2)
+    for k in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
+        d[k] = round(d[k] + pnl, 2)
+    d["total_trades"] += 1
+    d["wins" if pnl > 0 else "losses"] += 1
+    d["active_trade"] = None
+    for row in reversed(led["log"]):
+        if row["strat"] == strat and row["exit"] is None:
+            row.update(exit=price, pnl=pnl, reason=reason)
+            break
+    icon = "💰 PROFIT" if pnl >= 0 else "🔻 LOSS"
+    return f"""{reason} | <b>{strat}</b>
+
+🎯 <b>Strike:</b> {trade['index']} {trade['strike']}
+📥 <b>Entry:</b> ₹{trade['entry_premium']} | 📤 <b>Exit:</b> ₹{price}
+{icon}: <b>₹{pnl}</b>
+🏦 <b>Updated Capital:</b> ₹{d['capital']}"""
+
+
+def est_premium_now(trade, spot_now):
+    diff = spot_now - trade["entry_spot"]
+    if "PE" in trade["action"]:
+        diff = -diff
+    return round(max(0.05, trade["entry_premium"] + diff * 0.5), 2)
+
+
+def monitor_active_trades(led, spots, now_t):
+    msgs = []
+    for strat, d in led["strategies"].items():
+        trade = d["active_trade"]
+        if not trade or trade["index"] not in spots:
+            continue
+        p = est_premium_now(trade, spots[trade["index"]])
+        if not trade["tp1_hit"] and p >= trade["tp1_premium"]:
+            trade["tp1_hit"] = True
+            trade["current_sl_premium"] = trade["entry_premium"]
+            msgs.append(f"🔔 <b>TARGET 1 HIT ({strat})!</b>\nSL ko Cost (₹{trade['entry_premium']}) "
+                        f"pe trail kar diya. Target 2 ke liye hold jaari...")
+        reason = None
+        if p >= trade["tp2_premium"]:
+            reason = "🚀 TARGET 2 ACHIEVED"
+        elif p <= trade["current_sl_premium"]:
+            reason = "🛑 STOP LOSS HIT" if not trade["tp1_hit"] else "⚖️ COST-TO-COST TRAIL EXIT"
+        elif now_t >= _t(C.SQUARE_OFF):
+            reason = "⏰ 3:15 PM AUTO SQUARE-OFF"
+        if reason:
+            msgs.append(_close(led, strat, trade, p, reason))
+    return msgs
+
+
+def square_off_all(reason="⛔ MANUAL STOP"):
+    led = load_ledger()
+    spots = {}
+    for k, sym in TICKERS.items():
+        df = fetch_data(sym, "5m", "1d")
+        if df is not None:
+            spots[k] = float(df["Close"].iloc[-1])
+    msgs = []
+    for strat, d in led["strategies"].items():
+        tr = d["active_trade"]
+        if tr and tr["index"] in spots:
+            msgs.append(_close(led, strat, tr, est_premium_now(tr, spots[tr["index"]]), reason))
+    save_ledger(led)
+    return msgs
+
+
+# ==========================================
+# STRATEGY LOOP (har minute)
+# ==========================================
+def evaluate_strategies():
+    now = datetime.now(IST)
+    t = now.time()
+    if not is_trading_day(now.date()):                     # FIX: weekend/holiday pe kuch nahi
+        return []
+    # FIX: monitoring 3:20 tak chale taki 3:15 auto square-off sach mein ho
+    if t < _t(C.ENTRY_START) or t > dtime(15, 20):
+        return []
+
+    led = load_ledger()
+    today = now.date().isoformat()
+    for d in led["strategies"].values():
+        if d["day"] != today:
+            d["day"], d["trades_today"] = today, 0
+    msgs, spots = [], {}
+    can_enter = not led["paused"] and t < _t(C.SQUARE_OFF) and not (_t(C.NO_ENTRY[0]) <= t <= _t(C.NO_ENTRY[1]))
+
+    for idx, sym in TICKERS.items():
+        try:
+            df5 = fetch_data(sym, "5m", "5d")
+        except Exception:  # noqa
+            continue
+        if df5 is None or len(df5) < 50:
+            continue
+        if df5.index[-1].date() != now.date() or (now - df5.index[-1].to_pydatetime()).total_seconds() > 900:
+            continue                                        # FIX: purana/stale data pe trade nahi
+        df5 = add_indicators(df5)
+        spots[idx] = float(df5["Close"].iloc[-1])
+        if not can_enter:
+            continue
+
+        last, prev = df5.iloc[-2], df5.iloc[-3]
+        k5 = f"{idx}|{df5.index[-2]}"
+
+        # STRATEGY 1: Super-Fast Scalping (5m)
+        if last["Close"] > last["VWAP"] and prev["EMA9"] <= prev["EMA21"] and last["EMA9"] > last["EMA21"] and last["RSI"] > 55:
+            msgs.append(enter_virtual_trade(led, "Strat_1_Scalping_5m", idx, "BUY CE", spots[idx], 15, 22, 35, k5))
+        elif last["Close"] < last["VWAP"] and prev["EMA9"] >= prev["EMA21"] and last["EMA9"] < last["EMA21"] and last["RSI"] < 45:
+            msgs.append(enter_virtual_trade(led, "Strat_1_Scalping_5m", idx, "BUY PE", spots[idx], 15, 22, 35, k5))
+
+        # STRATEGY 2: Fast Momentum Breakout (5m)
+        if last["Close"] > last["BB_Upper"] and last["RSI"] > 60:
+            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY CE", spots[idx], 25, 50, 80, k5))
+        elif last["Close"] < last["BB_Lower"] and last["RSI"] < 40:
+            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY PE", spots[idx], 25, 50, 80, k5))
+
+        # STRATEGY 3: Intraday Pullback (10m). FIX: candles 9:15 se align (offset 5min)
+        df10 = add_indicators(resample(df5, "10min", "5min"))
+        if len(df10) >= 3:
+            l10 = df10.iloc[-2]
+            k10 = f"{idx}|{df10.index[-2]}"
+            if l10["EMA20"] > l10["EMA50"] and l10["Low"] <= l10["EMA20"] and l10["Close"] > l10["EMA20"] and l10["MACD"] > l10["MACD_Signal"]:
+                msgs.append(enter_virtual_trade(led, "Strat_3_Pullback_10m", idx, "BUY CE", spots[idx], 30, 60, 90, k10))
+            elif l10["EMA20"] < l10["EMA50"] and l10["High"] >= l10["EMA20"] and l10["Close"] < l10["EMA20"] and l10["MACD"] < l10["MACD_Signal"]:
+                msgs.append(enter_virtual_trade(led, "Strat_3_Pullback_10m", idx, "BUY PE", spots[idx], 30, 60, 90, k10))
+
+        # STRATEGY 4: ORB Trend-Following (15m)
+        df15 = resample(df5, "15min")
+        tc = df15[df15.index.date == now.date()]
+        if len(tc) >= 2:
+            orb_high, orb_low = tc.iloc[0]["High"], tc.iloc[0]["Low"]
+            l15 = tc.iloc[-2]
+            k15 = f"{idx}|{tc.index[-2]}"
+            if l15["Close"] > orb_high:
+                msgs.append(enter_virtual_trade(led, "Strat_4_ORB_Trend_15m", idx, "BUY CE", spots[idx], 35, 75, 120, k15))
+            elif l15["Close"] < orb_low:
+                msgs.append(enter_virtual_trade(led, "Strat_4_ORB_Trend_15m", idx, "BUY PE", spots[idx], 35, 75, 120, k15))
+
+    msgs += monitor_active_trades(led, spots, t)
+    save_ledger(led)
+    return [m for m in msgs if m]
+
+
+# ==========================================
+# REPORTS
+# ==========================================
+def performance_report(period_type="DAILY", reset=True, title=None):
+    led = load_ledger()
+    key = f"{period_type.lower()}_pnl"
+    msg = f"📊 <b>{title or period_type + ' PAPER TRADING REPORT'}</b> 📊\n"
+    msg += f"📅 Date: {datetime.now(IST).strftime('%d-%b-%Y')}\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
+    total = 0
+    for s, d in led["strategies"].items():
+        pnl = d[key]
+        wr = round(d["wins"] / d["total_trades"] * 100, 1) if d["total_trades"] else 0
+        icon = "🟢" if pnl >= 0 else "🔴"
+        msg += (f"🔹 <b>{s}</b>\n   • {period_type} P&L: {icon} <b>₹{pnl}</b>\n"
+                f"   • Current Capital: ₹{d['capital']} (Start: ₹{int(C.INITIAL_CAPITAL):,})\n"
+                f"   • Win Rate: {wr}% ({d['wins']}W / {d['losses']}L)\n\n")
+        total += d["capital"]
+        if reset:
+            d[key] = 0.0
+    if reset:
+        save_ledger(led)
+    net = round(total - C.INITIAL_CAPITAL * len(STRATEGIES), 2)
+    msg += (f"━━━━━━━━━━━━━━━━━━━━━━\n💰 <b>Total Virtual Capital:</b> ₹{round(total, 2)}\n"
+            f"📈 <b>Overall Net P&L:</b> ₹{net}\n<i>Premium estimate hai (spot ka 0.6%, delta 0.5). Charges nahi kaate.</i>")
+    return msg
+
+
+def wallet_status():
+    led = load_ledger()
+    lines = ["💼 <b>Wallet Status</b>" + ("  (⏸ PAUSED)" if led["paused"] else "")]
+    for s, d in led["strategies"].items():
+        lines.append(f"\n🔹 {s}: ₹{d['capital']:,.0f} ({d['capital'] - C.INITIAL_CAPITAL:+,.0f})")
+        tr = d["active_trade"]
+        if tr:
+            lines.append(f"   Open: {tr['index']} {tr['strike']} x{tr['qty']} @ ₹{tr['entry_premium']} "
+                         f"(SL ₹{tr['current_sl_premium']}, T2 ₹{tr['tp2_premium']})")
+    return "\n".join(lines)
+
+
+def todays_trades():
+    led = load_ledger()
+    today = datetime.now(IST).date().isoformat()
+    rows = [r for r in led["log"] if r["day"] == today]
+    if not rows:
+        return "Aaj abhi tak koi trade nahi."
+    out = ["📜 <b>Aaj ke Trades</b>"]
+    for r in rows:
+        st = f"{r['reason']} @ ₹{r['exit']} → ₹{r['pnl']}" if r["exit"] is not None else "OPEN"
+        out.append(f"{r['time']} {r['strat']} {r['index']} {r['strike']} @ ₹{r['entry']} → {st}")
+    return "\n".join(out)
+
+
+def set_paused(v):
+    led = load_ledger()
+    led["paused"] = bool(v)
+    save_ledger(led)
+
+
+def is_paused():
+    return load_ledger()["paused"]

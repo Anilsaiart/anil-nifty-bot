@@ -22,6 +22,7 @@ STRATEGIES = [
     "Strat_2_Momentum_5m",
     "Strat_3_Pullback_10m",
     "Strat_4_ORB_Trend_15m",
+    "Strat_5_Hedged_Spread_15m",
 ]
 TICKERS = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
@@ -172,6 +173,75 @@ def enter_virtual_trade(led, strat, index_name, action, spot, sl, tp1, tp2, sign
 💼 <b>Available Capital:</b> ₹{round(d['capital'], 2)}"""
 
 
+def enter_hedged_spread(led, index_name, direction, spot, signal_key):
+    strat = "Strat_5_Hedged_Spread_15m"
+    d = led["strategies"][strat]
+    if d["active_trade"] is not None or d["last_signal"] == signal_key:
+        return None
+    if C.MAX_TRADES_PER_DAY and d["trades_today"] >= C.MAX_TRADES_PER_DAY:
+        return None
+    atm = get_atm_strike(index_name, spot)
+    qty = 1 * C.LOT_SIZES[index_name]
+    gap = 200 if index_name == "NIFTY" else 500
+    if direction == "BULLISH":
+        buy_leg, sell_leg = f"{atm} CE", f"{atm + gap} CE"
+    else:
+        buy_leg, sell_leg = f"{atm} PE", f"{atm - gap} PE"
+    buy_prem = round(spot * 0.006, 2)
+    sell_prem = round(spot * 0.0025, 2)
+    net_debit = round(buy_prem - sell_prem, 2)
+    now = datetime.now(IST)
+    trade = {"index": index_name, "type": "HEDGED_SPREAD", "direction": direction,
+             "buy_leg": buy_leg, "sell_leg": sell_leg, "entry_spot": round(spot, 2),
+             "buy_entry_prem": buy_prem, "sell_entry_prem": sell_prem, "net_debit": net_debit,
+             "qty": qty, "entry_time": now.strftime("%I:%M %p")}
+    d["active_trade"] = trade
+    d["last_signal"] = signal_key
+    d["trades_today"] += 1
+    led["log"].append({"day": now.date().isoformat(), "strat": strat, "index": index_name,
+                       "strike": f"{buy_leg} / -{sell_leg}", "entry": net_debit, "time": trade["entry_time"],
+                       "exit": None, "pnl": None, "reason": "OPEN"})
+    return f"""🛡️ <b>HEDGED SPREAD ENTRY | {strat}</b>
+
+📊 <b>Index:</b> {index_name} (15m) | <b>View:</b> {direction}
+🟢 <b>BUY Leg:</b> <code>{buy_leg}</code> @ ₹{buy_prem}
+🔴 <b>SELL Hedge:</b> <code>{sell_leg}</code> @ ₹{sell_prem}
+💰 <b>Net Cost (Max Risk):</b> ₹{net_debit}/qty | <b>Qty:</b> {qty}
+
+🎯 <b>Target:</b> +35% on Net Debit | 🛑 <b>SL:</b> -25% on Net Debit
+💼 <b>Capital Allocated:</b> ₹{d['capital']}"""
+
+
+def _close_spread(led, strat, trade, net_pnl_per_qty, reason):
+    d = led["strategies"][strat]
+    pnl = round(net_pnl_per_qty * trade["qty"], 2)
+    d["capital"] = round(d["capital"] + pnl, 2)
+    for k in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
+        d[k] = round(d[k] + pnl, 2)
+    d["total_trades"] += 1
+    d["wins" if pnl > 0 else "losses"] += 1
+    d["active_trade"] = None
+    exit_val = round(trade["net_debit"] + net_pnl_per_qty, 2)
+    for row in reversed(led["log"]):
+        if row["strat"] == strat and row["exit"] is None:
+            row.update(exit=exit_val, pnl=pnl, reason=reason)
+            break
+    icon = "💰 PROFIT" if pnl >= 0 else "🔻 LOSS"
+    return f"""{reason} | <b>{strat}</b>
+
+🛡️ <b>Spread:</b> {trade['index']} BUY {trade['buy_leg']} / SELL {trade['sell_leg']}
+📥 <b>Net Debit:</b> ₹{trade['net_debit']} | 📤 <b>Exit Value:</b> ₹{exit_val}
+{icon}: <b>₹{pnl}</b>
+🏦 <b>Updated Capital:</b> ₹{d['capital']}"""
+
+
+def spread_pnl_now(trade, spot_now):
+    diff = spot_now - trade["entry_spot"]
+    if trade["direction"] == "BEARISH":
+        diff = -diff
+    return round(diff * 0.25, 2)     # net delta 0.50 - 0.25
+
+
 def _close(led, strat, trade, price, reason):
     d = led["strategies"][strat]
     pnl = round((price - trade["entry_premium"]) * trade["qty"], 2)
@@ -207,6 +277,18 @@ def monitor_active_trades(led, spots, now_t):
         trade = d["active_trade"]
         if not trade or trade["index"] not in spots:
             continue
+        if trade.get("type") == "HEDGED_SPREAD":
+            npl = spread_pnl_now(trade, spots[trade["index"]])
+            reason = None
+            if npl >= trade["net_debit"] * 0.35:
+                reason = "🚀 HEDGED TARGET HIT (+35%)"
+            elif npl <= -trade["net_debit"] * 0.25:
+                reason = "🛑 HEDGED SL HIT (-25%)"
+            elif now_t >= _t(C.SQUARE_OFF):
+                reason = "⏰ 3:15 PM AUTO SQUARE-OFF"
+            if reason:
+                msgs.append(_close_spread(led, strat, trade, npl, reason))
+            continue
         p = est_premium_now(trade, spots[trade["index"]])
         if not trade["tp1_hit"] and p >= trade["tp1_premium"]:
             trade["tp1_hit"] = True
@@ -235,7 +317,9 @@ def square_off_all(reason="⛔ MANUAL STOP"):
     msgs = []
     for strat, d in led["strategies"].items():
         tr = d["active_trade"]
-        if tr and tr["index"] in spots:
+        if tr and tr["index"] in spots and tr.get("type") == "HEDGED_SPREAD":
+            msgs.append(_close_spread(led, strat, tr, spread_pnl_now(tr, spots[tr["index"]]), reason))
+        elif tr and tr["index"] in spots:
             msgs.append(_close(led, strat, tr, est_premium_now(tr, spots[tr["index"]]), reason))
     save_ledger(led)
     return msgs
@@ -301,7 +385,7 @@ def evaluate_strategies():
                 msgs.append(enter_virtual_trade(led, "Strat_3_Pullback_10m", idx, "BUY PE", spots[idx], 30, 60, 90, k10))
 
         # STRATEGY 4: ORB Trend-Following (15m)
-        df15 = resample(df5, "15min")
+        df15 = add_indicators(resample(df5, "15min"))
         tc = df15[df15.index.date == now.date()]
         if len(tc) >= 2:
             orb_high, orb_low = tc.iloc[0]["High"], tc.iloc[0]["Low"]
@@ -311,6 +395,15 @@ def evaluate_strategies():
                 msgs.append(enter_virtual_trade(led, "Strat_4_ORB_Trend_15m", idx, "BUY CE", spots[idx], 35, 75, 120, k15))
             elif l15["Close"] < orb_low:
                 msgs.append(enter_virtual_trade(led, "Strat_4_ORB_Trend_15m", idx, "BUY PE", spots[idx], 35, 75, 120, k15))
+
+        # STRATEGY 5: Hedged Spread (15m) - EMA 20/50 trend + close EMA20 ke upar/neeche
+        if len(df15) >= 3:
+            l15 = df15.iloc[-2]
+            k15s = f"{idx}|{df15.index[-2]}"
+            if l15["EMA20"] > l15["EMA50"] and l15["Close"] > l15["EMA20"]:
+                msgs.append(enter_hedged_spread(led, idx, "BULLISH", spots[idx], k15s))
+            elif l15["EMA20"] < l15["EMA50"] and l15["Close"] < l15["EMA20"]:
+                msgs.append(enter_hedged_spread(led, idx, "BEARISH", spots[idx], k15s))
 
     msgs += monitor_active_trades(led, spots, t)
     save_ledger(led)
@@ -350,7 +443,10 @@ def wallet_status():
     for s, d in led["strategies"].items():
         lines.append(f"\n🔹 {s}: ₹{d['capital']:,.0f} ({d['capital'] - C.INITIAL_CAPITAL:+,.0f})")
         tr = d["active_trade"]
-        if tr:
+        if tr and tr.get("type") == "HEDGED_SPREAD":
+            lines.append(f"   Open spread: {tr['index']} BUY {tr['buy_leg']} / SELL {tr['sell_leg']} "
+                         f"x{tr['qty']}, net debit ₹{tr['net_debit']}")
+        elif tr:
             lines.append(f"   Open: {tr['index']} {tr['strike']} x{tr['qty']} @ ₹{tr['entry_premium']} "
                          f"(SL ₹{tr['current_sl_premium']}, T2 ₹{tr['tp2_premium']})")
     return "\n".join(lines)

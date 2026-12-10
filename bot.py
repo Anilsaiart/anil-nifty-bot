@@ -49,7 +49,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     st = "PAUSED" if P.is_paused() else "CHALU"
     await update.message.reply_text(
         f"\U0001F916 Anil Paper Trading Bot v2 ({st}) - sirf PAPER TRADING.\n"
-        "5 strategies (Scalping 5m, Momentum 5m, Pullback 10m, ORB 15m, Hedged Spread 15m), har ek \u20b950,000.\n"
+        "6 strategies (Scalping 5m, Momentum 5m, Pullback 10m, ORB 15m, Hedged Spread 15m, Credit Spread 15m), har ek \u20b950,000.\n"
         "Saare options: text box ke paas \u2630 Menu button.", reply_markup=KEYBOARD)
 
 
@@ -120,13 +120,13 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/reset_all : paanchon wallet wapas 50,000 (sab history saaf)."""
+    """/reset_all : chhahon wallet wapas 50,000 (sab history saaf)."""
     if not allowed(update):
         return
     if os.path.exists(C.LEDGER_FILE):
         os.remove(C.LEDGER_FILE)
     P.save_ledger(P.load_ledger())
-    await update.message.reply_text("Paanchon wallets reset: \u20b950,000 each.")
+    await update.message.reply_text("Chhahon wallets reset: \u20b950,000 each.")
     await cloud.backup(ctx.bot, force=True)
 
 
@@ -178,7 +178,7 @@ async def post_init(app):
     await cloud.backup(app.bot)
     try:
         await send(app, "\U0001F916 <b>Paper Trading Bot v2 Activated!</b>\n"
-                        "Paanchon strategies \u20b950,000-\u20b950,000 virtual capital ke saath live. Sirf PAPER.")
+                        "Chhahon strategies \u20b950,000-\u20b950,000 virtual capital ke saath live. Sirf PAPER.")
         if C.SEND_TEST_REPORT_ON_START:
             await send(app, P.performance_report("DAILY", reset=False, title="TEST DAILY REPORT (sample)"))
     except Exception:  # noqa

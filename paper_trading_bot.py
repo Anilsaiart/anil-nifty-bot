@@ -44,7 +44,8 @@ def is_trading_day(d):
 def _new_strat():
     return {"capital": C.INITIAL_CAPITAL, "daily_pnl": 0.0, "weekly_pnl": 0.0, "monthly_pnl": 0.0,
             "total_trades": 0, "wins": 0, "losses": 0, "active_trade": None,
-            "day": "", "trades_today": 0, "last_signal": ""}
+            "day": "", "trades_today": 0, "last_signal": "", "sl_streak": 0,
+            "w_trades": 0, "w_wins": 0, "w_losses": 0, "w_peak": 0.0, "w_maxdd": 0.0}
 
 
 def load_ledger():
@@ -110,6 +111,14 @@ def add_indicators(df):
     df["MACD"] = ema12 - ema26
     df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
 
+    # ATR(14) aur candle body (range/momentum filter ke liye)
+    pc = df["Close"].shift(1)
+    tr = pd.concat([df["High"] - df["Low"], (df["High"] - pc).abs(), (df["Low"] - pc).abs()], axis=1).max(axis=1)
+    df["ATR"] = tr.rolling(14).mean()
+    df["Range"] = df["High"] - df["Low"]
+    df["Body"] = (df["Close"] - df["Open"]).abs()
+    df["BB_Width"] = (df["BB_Upper"] - df["BB_Lower"]) / df["BB_Mid"]
+
     # VWAP. Index (^NSEI) ka volume Yahoo pe 0 aata hai, isliye ye asal mein
     # din ka average typical price ban jaata hai (Anil ke code jaisa: 0 -> 1).
     # FIX: groupby(...).replace() pandas mein error deta tha.
@@ -128,6 +137,46 @@ def resample(df, rule, offset=None):
 # ==========================================
 # PAPER TRADE
 # ==========================================
+def can_open(d, strat, signal_key):
+    """Common guards: ek trade, same candle dobara nahi, daily limit, 2 SL streak."""
+    if d["active_trade"] is not None or d["last_signal"] == signal_key:
+        return False
+    limit = C.MAX_TRADES_PER_STRAT.get(strat, C.MAX_TRADES_PER_DAY)
+    if limit and d["trades_today"] >= limit:
+        return False
+    if strat in C.SL_STREAK_STRATS and d["sl_streak"] >= C.SL_STREAK_STOP:
+        return False
+    win = C.ENTRY_WINDOW.get(strat)
+    if win and not (_t(win[0]) <= datetime.now(IST).time() <= _t(win[1])):
+        return False
+    return True
+
+
+def _book(d, pnl, reason):
+    """Har exit ka hisab ek jagah: capital, daily/weekly/monthly, W/L, weekly drawdown, SL streak."""
+    d["capital"] = round(d["capital"] + pnl, 2)
+    for k in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
+        d[k] = round(d[k] + pnl, 2)
+    d["total_trades"] += 1
+    d["wins" if pnl > 0 else "losses"] += 1
+    d["w_trades"] += 1
+    d["w_wins" if pnl > 0 else "w_losses"] += 1
+    d["w_peak"] = max(d["w_peak"], d["weekly_pnl"])
+    d["w_maxdd"] = round(max(d["w_maxdd"], d["w_peak"] - d["weekly_pnl"]), 2)
+    if "SL" in reason or "STOP LOSS" in reason:
+        d["sl_streak"] += 1
+    elif pnl > 0:
+        d["sl_streak"] = 0
+    d["active_trade"] = None
+
+
+def risk_lots(risk_per_qty, lot):
+    """₹RISK_PER_TRADE ke hisab se lots (kam se kam 1)."""
+    if risk_per_qty <= 0:
+        return 1
+    return max(1, int(C.RISK_PER_TRADE // (risk_per_qty * lot)))
+
+
 def get_atm_strike(index_name, spot):
     step = 50 if index_name == "NIFTY" else 100
     return int(round(spot / step) * step)
@@ -135,18 +184,15 @@ def get_atm_strike(index_name, spot):
 
 def enter_virtual_trade(led, strat, index_name, action, spot, sl, tp1, tp2, signal_key):
     d = led["strategies"][strat]
-    if d["active_trade"] is not None:
-        return None
-    if d["last_signal"] == signal_key:          # FIX: SL ke baad usi candle pe dobara entry nahi
-        return None
-    if C.MAX_TRADES_PER_DAY and d["trades_today"] >= C.MAX_TRADES_PER_DAY:
+    if not can_open(d, strat, signal_key):      # FIX: same candle, daily limit, SL streak
         return None
 
     strike = get_atm_strike(index_name, spot)
     opt_type = "CE" if "CE" in action else "PE"
     est_premium = round(spot * 0.006, 2)
     lot = C.LOT_SIZES[index_name]
-    lots = max(1, int(d["capital"] // (est_premium * lot)))
+    # Barabar risk: SL lagne par ~₹RISK_PER_TRADE nuksan; ₹50,000 base se zyada paisa nahi lagta
+    lots = min(risk_lots(sl, lot), max(1, int(C.INITIAL_CAPITAL // (est_premium * lot))))
     qty = lots * lot
     now = datetime.now(IST)
 
@@ -168,21 +214,19 @@ def enter_virtual_trade(led, strat, index_name, action, spot, sl, tp1, tp2, sign
 📦 <b>Qty:</b> {qty} ({lots} Lots)
 💰 <b>Entry Premium (est.):</b> ₹{est_premium}
 
-🛑 <b>SL:</b> ₹{trade['current_sl_premium']} (-{sl} pts)
+🛑 <b>SL:</b> ₹{trade['current_sl_premium']} (-{sl} pts) | Risk ~₹{round(sl * qty):,}
 🏆 <b>Target 1:</b> ₹{trade['tp1_premium']} (+{tp1} pts)
 🚀 <b>Target 2:</b> ₹{trade['tp2_premium']} (+{tp2} pts)
 💼 <b>Available Capital:</b> ₹{round(d['capital'], 2)}"""
 
 
-def enter_hedged_spread(led, index_name, direction, spot, signal_key):
+def enter_hedged_spread(led, index_name, direction, spot, signal_key, atr15=None):
     strat = "Strat_5_Hedged_Spread_15m"
     d = led["strategies"][strat]
-    if d["active_trade"] is not None or d["last_signal"] == signal_key:
-        return None
-    if C.MAX_TRADES_PER_DAY and d["trades_today"] >= C.MAX_TRADES_PER_DAY:
+    if not can_open(d, strat, signal_key):
         return None
     atm = get_atm_strike(index_name, spot)
-    qty = 1 * C.LOT_SIZES[index_name]
+    lot = C.LOT_SIZES[index_name]
     gap = 200 if index_name == "NIFTY" else 500
     if direction == "BULLISH":
         buy_leg, sell_leg = f"{atm} CE", f"{atm + gap} CE"
@@ -191,8 +235,16 @@ def enter_hedged_spread(led, index_name, direction, spot, signal_key):
     buy_prem = round(spot * 0.006, 2)
     sell_prem = round(spot * 0.0025, 2)
     net_debit = round(buy_prem - sell_prem, 2)
+    # 2026-12-11: SL/Target 15m ATR se (net delta 0.25). SL 1.5xATR, Target 2.5xATR (~1:1.7)
+    atr15 = atr15 or spot * 0.0015
+    sl_q = round(min(max(0.25 * 1.5 * atr15, net_debit * 0.12), net_debit * 0.30), 2)
+    tp_q = round(min(0.25 * 2.5 * atr15, (gap - net_debit) * 0.6), 2)
+    if tp_q < net_debit * 0.15 or tp_q < sl_q * 1.3:     # dheema market / kharab R:R -> skip
+        return None
+    lots = risk_lots(sl_q, lot)
+    qty = lots * lot
     now = datetime.now(IST)
-    trade = {"index": index_name, "type": "HEDGED_SPREAD", "direction": direction,
+    trade = {"index": index_name, "type": "HEDGED_SPREAD", "sl_q": sl_q, "tp_q": tp_q, "direction": direction,
              "buy_leg": buy_leg, "sell_leg": sell_leg, "entry_spot": round(spot, 2),
              "buy_entry_prem": buy_prem, "sell_entry_prem": sell_prem, "net_debit": net_debit,
              "qty": qty, "entry_time": now.strftime("%I:%M %p")}
@@ -209,19 +261,15 @@ def enter_hedged_spread(led, index_name, direction, spot, signal_key):
 🔴 <b>SELL Hedge:</b> <code>{sell_leg}</code> @ ₹{sell_prem}
 💰 <b>Net Cost (Max Risk):</b> ₹{net_debit}/qty | <b>Qty:</b> {qty}
 
-🎯 <b>Target:</b> +35% on Net Debit | 🛑 <b>SL:</b> -25% on Net Debit
+🎯 <b>Target:</b> +₹{tp_q}/qty ({round(tp_q / net_debit * 100)}%) | 🛑 <b>SL:</b> -₹{sl_q}/qty ({round(sl_q / net_debit * 100)}%)
+⚖️ <b>R:R</b> 1:{round(tp_q / sl_q, 1)} | Risk ~₹{round(sl_q * qty):,} | Max profit (spread) ₹{round(gap - net_debit, 2)}/qty
 💼 <b>Capital Allocated:</b> ₹{d['capital']}"""
 
 
 def _close_spread(led, strat, trade, net_pnl_per_qty, reason):
     d = led["strategies"][strat]
     pnl = round(net_pnl_per_qty * trade["qty"], 2)
-    d["capital"] = round(d["capital"] + pnl, 2)
-    for k in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
-        d[k] = round(d[k] + pnl, 2)
-    d["total_trades"] += 1
-    d["wins" if pnl > 0 else "losses"] += 1
-    d["active_trade"] = None
+    _book(d, pnl, reason)
     exit_val = round(trade["net_debit"] + net_pnl_per_qty, 2)
     for row in reversed(led["log"]):
         if row["strat"] == strat and row["exit"] is None:
@@ -239,9 +287,7 @@ def _close_spread(led, strat, trade, net_pnl_per_qty, reason):
 def enter_credit_spread(led, index_name, direction, spot, signal_key):
     strat = "Strat_6_Credit_Spread_15m"
     d = led["strategies"][strat]
-    if d["active_trade"] is not None or d["last_signal"] == signal_key:
-        return None
-    if C.MAX_TRADES_PER_DAY and d["trades_today"] >= C.MAX_TRADES_PER_DAY:
+    if not can_open(d, strat, signal_key):
         return None
     atm = get_atm_strike(index_name, spot)
     qty = 1 * C.LOT_SIZES[index_name]
@@ -289,12 +335,7 @@ def credit_pnl_now(trade, spot_now, now=None):
 def _close_credit(led, strat, trade, pnl_q, reason):
     d = led["strategies"][strat]
     pnl = round(pnl_q * trade["qty"], 2)
-    d["capital"] = round(d["capital"] + pnl, 2)
-    for k in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
-        d[k] = round(d[k] + pnl, 2)
-    d["total_trades"] += 1
-    d["wins" if pnl > 0 else "losses"] += 1
-    d["active_trade"] = None
+    _book(d, pnl, reason)
     exit_val = round(trade["net_credit"] - pnl_q, 2)      # spread wapas khareedne ki keemat
     for row in reversed(led["log"]):
         if row["strat"] == strat and row["exit"] is None:
@@ -319,12 +360,7 @@ def spread_pnl_now(trade, spot_now):
 def _close(led, strat, trade, price, reason):
     d = led["strategies"][strat]
     pnl = round((price - trade["entry_premium"]) * trade["qty"], 2)
-    d["capital"] = round(d["capital"] + pnl, 2)
-    for k in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
-        d[k] = round(d[k] + pnl, 2)
-    d["total_trades"] += 1
-    d["wins" if pnl > 0 else "losses"] += 1
-    d["active_trade"] = None
+    _book(d, pnl, reason)
     for row in reversed(led["log"]):
         if row["strat"] == strat and row["exit"] is None:
             row.update(exit=price, pnl=pnl, reason=reason)
@@ -366,10 +402,12 @@ def monitor_active_trades(led, spots, now_t):
         if trade.get("type") == "HEDGED_SPREAD":
             npl = spread_pnl_now(trade, spots[trade["index"]])
             reason = None
-            if npl >= trade["net_debit"] * 0.35:
-                reason = "🚀 HEDGED TARGET HIT (+35%)"
-            elif npl <= -trade["net_debit"] * 0.25:
-                reason = "🛑 HEDGED SL HIT (-25%)"
+            tp_q = trade.get("tp_q", trade["net_debit"] * 0.35)
+            sl_q = trade.get("sl_q", trade["net_debit"] * 0.25)
+            if npl >= tp_q:
+                reason = "🚀 HEDGED TARGET HIT"
+            elif npl <= -sl_q:
+                reason = "🛑 HEDGED SL HIT"
             elif now_t >= _t(C.SQUARE_OFF):
                 reason = "⏰ 3:15 PM AUTO SQUARE-OFF"
             if reason:
@@ -429,7 +467,7 @@ def evaluate_strategies():
     today = now.date().isoformat()
     for d in led["strategies"].values():
         if d["day"] != today:
-            d["day"], d["trades_today"] = today, 0
+            d["day"], d["trades_today"], d["sl_streak"] = today, 0, 0
     msgs, spots = [], {}
     can_enter = not led["paused"] and t < _t(C.SQUARE_OFF) and not (_t(C.NO_ENTRY[0]) <= t <= _t(C.NO_ENTRY[1]))
 
@@ -456,11 +494,23 @@ def evaluate_strategies():
         elif last["Close"] < last["VWAP"] and prev["EMA9"] >= prev["EMA21"] and last["EMA9"] < last["EMA21"] and last["RSI"] < 45:
             msgs.append(enter_virtual_trade(led, "Strat_1_Scalping_5m", idx, "BUY PE", spots[idx], 15, 22, 35, k5))
 
-        # STRATEGY 2: Fast Momentum Breakout (5m)
-        if last["Close"] > last["BB_Upper"] and last["RSI"] > 60:
-            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY CE", spots[idx], 25, 50, 80, k5))
-        elif last["Close"] < last["BB_Lower"] and last["RSI"] < 40:
-            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY PE", spots[idx], 25, 50, 80, k5))
+        # STRATEGY 2: Momentum Breakout (5m) - 2026-12-11 trend + range filter
+        # Trend: EMA20/EMA50 ki disha + EMA20 upar/neeche ja raha (3 candle). Range: candle >= 1.2x ATR,
+        # body >= 60% (taaqatwar close), BB chaudi ho rahi (squeeze/chop nahi). RSI 60-75 / 25-40.
+        # (Yahoo pe index volume 0 aata hai, isliye volume ki jagah range confirmation.)
+        p3 = df5.iloc[-5]
+        atr5 = float(last["ATR"]) if pd.notna(last["ATR"]) else spots[idx] * 0.0008
+        strong = (last["Range"] >= 1.2 * atr5 and last["Body"] >= 0.6 * last["Range"]
+                  and last["BB_Width"] > df5["BB_Width"].iloc[-22:-2].mean())
+        # SL/Target 5m ATR se (premium = spot x delta 0.5). SL 1.2xATR spot, T1 1.5R, T2 2.5R
+        sl2 = round(min(max(0.5 * 1.2 * atr5, spots[idx] * 0.0004), spots[idx] * 0.0012), 1)
+        tp1_2, tp2_2 = round(sl2 * 1.5, 1), round(sl2 * 2.5, 1)
+        up = last["EMA20"] > last["EMA50"] and last["EMA20"] > p3["EMA20"] and last["Close"] > last["VWAP"]
+        dn = last["EMA20"] < last["EMA50"] and last["EMA20"] < p3["EMA20"] and last["Close"] < last["VWAP"]
+        if strong and up and last["Close"] > last["Open"] and last["Close"] > last["BB_Upper"] and 60 < last["RSI"] < 75:
+            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY CE", spots[idx], sl2, tp1_2, tp2_2, k5))
+        elif strong and dn and last["Close"] < last["Open"] and last["Close"] < last["BB_Lower"] and 25 < last["RSI"] < 40:
+            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY PE", spots[idx], sl2, tp1_2, tp2_2, k5))
 
         # STRATEGY 3: Intraday Pullback (10m). FIX: candles 9:15 se align (offset 5min)
         df10 = add_indicators(resample(df5, "10min", "5min"))
@@ -488,10 +538,15 @@ def evaluate_strategies():
         if len(df15) >= 3:
             l15 = df15.iloc[-2]
             k15s = f"{idx}|{df15.index[-2]}"
-            if l15["EMA20"] > l15["EMA50"] and l15["Close"] > l15["EMA20"]:
-                msgs.append(enter_hedged_spread(led, idx, "BULLISH", spots[idx], k15s))
-            elif l15["EMA20"] < l15["EMA50"] and l15["Close"] < l15["EMA20"]:
-                msgs.append(enter_hedged_spread(led, idx, "BEARISH", spots[idx], k15s))
+            # 2026-12-11: sirf saaf momentum - VWAP, MACD, RSI 55-70 / 30-45, aur candle body >= 0.5x ATR
+            atr15 = float(l15["ATR"]) if pd.notna(l15["ATR"]) else None
+            mom = atr15 is not None and l15["Body"] >= 0.5 * atr15
+            if (mom and l15["EMA20"] > l15["EMA50"] and l15["Close"] > l15["EMA20"] and l15["Close"] > l15["VWAP"]
+                    and l15["MACD"] > l15["MACD_Signal"] and 55 < l15["RSI"] < 70 and l15["Close"] > l15["Open"]):
+                msgs.append(enter_hedged_spread(led, idx, "BULLISH", spots[idx], k15s, atr15))
+            elif (mom and l15["EMA20"] < l15["EMA50"] and l15["Close"] < l15["EMA20"] and l15["Close"] < l15["VWAP"]
+                    and l15["MACD"] < l15["MACD_Signal"] and 30 < l15["RSI"] < 45 and l15["Close"] < l15["Open"]):
+                msgs.append(enter_hedged_spread(led, idx, "BEARISH", spots[idx], k15s, atr15))
 
         # STRATEGY 6: Credit Spread (15m) - VWAP + EMA20 + RSI, sirf 9:45 AM - 2:00 PM
         if len(df15) >= 3 and dtime(9, 45) <= t <= dtime(14, 0):
@@ -515,19 +570,31 @@ def performance_report(period_type="DAILY", reset=True, title=None):
     key = f"{period_type.lower()}_pnl"
     msg = f"📊 <b>{title or period_type + ' PAPER TRADING REPORT'}</b> 📊\n"
     msg += f"📅 Date: {datetime.now(IST).strftime('%d-%b-%Y')}\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
-    total = 0
+    total, rank = 0, []
     for s, d in led["strategies"].items():
         pnl = d[key]
         wr = round(d["wins"] / d["total_trades"] * 100, 1) if d["total_trades"] else 0
         icon = "🟢" if pnl >= 0 else "🔴"
-        msg += (f"🔹 <b>{s}</b>\n   • {period_type} P&L: {icon} <b>₹{pnl}</b>\n"
+        pct = round(pnl / C.INITIAL_CAPITAL * 100, 2)
+        msg += (f"🔹 <b>{s}</b>\n   • {period_type} P&L: {icon} <b>₹{pnl}</b> ({pct:+}% on ₹50k)\n"
                 f"   • Current Capital: ₹{d['capital']} (Start: ₹{int(C.INITIAL_CAPITAL):,})\n"
-                f"   • Win Rate: {wr}% ({d['wins']}W / {d['losses']}L)\n\n")
+                f"   • Win Rate: {wr}% ({d['wins']}W / {d['losses']}L)\n")
+        if period_type == "WEEKLY":
+            wwr = round(d["w_wins"] / d["w_trades"] * 100, 1) if d["w_trades"] else 0
+            msg += f"   • Is hafte: {d['w_trades']} trades, {wwr}% win, Max DD ₹{d['w_maxdd']}\n"
+        msg += "\n"
+        rank.append((pnl, s))
         total += d["capital"]
         if reset:
             d[key] = 0.0
+            if period_type == "WEEKLY":
+                d.update(w_trades=0, w_wins=0, w_losses=0, w_peak=0.0, w_maxdd=0.0)
     if reset:
         save_ledger(led)
+    if period_type in ("WEEKLY", "MONTHLY") and rank:
+        rank.sort(reverse=True)
+        msg += "🏁 <b>Ranking (₹50k base):</b>\n" + "\n".join(
+            f"{i}. {n} ₹{p}" for i, (p, n) in enumerate(rank, 1)) + "\n\n"
     net = round(total - C.INITIAL_CAPITAL * len(STRATEGIES), 2)
     msg += (f"━━━━━━━━━━━━━━━━━━━━━━\n💰 <b>Total Virtual Capital:</b> ₹{round(total, 2)}\n"
             f"📈 <b>Overall Net P&L:</b> ₹{net}\n<i>Premium estimate hai (spot ka 0.6%, delta 0.5). Charges nahi kaate.</i>")

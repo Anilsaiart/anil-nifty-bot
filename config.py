@@ -29,6 +29,15 @@ LOT_SIZES = {"NIFTY": 65, "BANKNIFTY": 30}
 
 # Ek strategy din mein max kitne trade le (0 = koi limit nahi)
 MAX_TRADES_PER_DAY = 3
+# 2026-12-11: over-trading control. In strategies ki alag (kam) limit
+MAX_TRADES_PER_STRAT = {"Strat_2_Momentum_5m": 2, "Strat_5_Hedged_Spread_15m": 2}
+# Din mein lagataar itne SL -> us strategy mein us din naye trade band
+SL_STREAK_STOP = 2
+SL_STREAK_STRATS = ["Strat_2_Momentum_5m", "Strat_5_Hedged_Spread_15m"]
+# Barabar comparison: har trade ka risk (SL lagne par nuksan) ₹50,000 base ka 2%
+RISK_PER_TRADE = 1000.0
+# Strategy 2 aur 5: opening ka shor (9:15-10:00) aur 2:45 ke baad nayi entry nahi
+ENTRY_WINDOW = {"Strat_2_Momentum_5m": ("10:00", "14:45"), "Strat_5_Hedged_Spread_15m": ("10:00", "14:45")}
 
 # ---------------- TIME RULES (IST) ----------------
 ENTRY_START = "09:25"

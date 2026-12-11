@@ -119,6 +119,33 @@ def add_indicators(df):
     df["Body"] = (df["Close"] - df["Open"]).abs()
     df["BB_Width"] = (df["BB_Upper"] - df["BB_Lower"]) / df["BB_Mid"]
 
+    # 2026-12-11: Supertrend(10,3) aur ADX(14) - Strat 2 / Strat 5 ke naye design ke liye
+    atr_w = tr.ewm(alpha=1 / 10, adjust=False).mean()
+    hl2 = (df["High"] + df["Low"]) / 2
+    ub, lb = (hl2 + 3 * atr_w).values, (hl2 - 3 * atr_w).values
+    c = df["Close"].values
+    fu, fl = ub.copy(), lb.copy()
+    sdir, st = [1.0] * len(df), [float("nan")] * len(df)
+    for i in range(1, len(df)):
+        fu[i] = ub[i] if (ub[i] < fu[i - 1] or c[i - 1] > fu[i - 1]) else fu[i - 1]
+        fl[i] = lb[i] if (lb[i] > fl[i - 1] or c[i - 1] < fl[i - 1]) else fl[i - 1]
+        if sdir[i - 1] == 1 and c[i] < fl[i]:
+            sdir[i] = -1.0
+        elif sdir[i - 1] == -1 and c[i] > fu[i]:
+            sdir[i] = 1.0
+        else:
+            sdir[i] = sdir[i - 1]
+        st[i] = fl[i] if sdir[i] == 1 else fu[i]
+    df["ST_dir"], df["ST"] = sdir, st
+    up_m, dn_m = df["High"].diff(), -df["Low"].diff()
+    pdm = up_m.where((up_m > dn_m) & (up_m > 0), 0.0)
+    ndm = dn_m.where((dn_m > up_m) & (dn_m > 0), 0.0)
+    atr14 = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    pdi = 100 * pdm.ewm(alpha=1 / 14, adjust=False).mean() / atr14
+    ndi = 100 * ndm.ewm(alpha=1 / 14, adjust=False).mean() / atr14
+    df["PDI"], df["NDI"] = pdi, ndi
+    df["ADX"] = (100 * (pdi - ndi).abs() / (pdi + ndi)).ewm(alpha=1 / 14, adjust=False).mean()
+
     # VWAP. Index (^NSEI) ka volume Yahoo pe 0 aata hai, isliye ye asal mein
     # din ka average typical price ban jaata hai (Anil ke code jaisa: 0 -> 1).
     # FIX: groupby(...).replace() pandas mein error deta tha.
@@ -235,11 +262,11 @@ def enter_hedged_spread(led, index_name, direction, spot, signal_key, atr15=None
     buy_prem = round(spot * 0.006, 2)
     sell_prem = round(spot * 0.0025, 2)
     net_debit = round(buy_prem - sell_prem, 2)
-    # 2026-12-11: SL/Target 15m ATR se (net delta 0.25). SL 1.5xATR, Target 2.5xATR (~1:1.7)
+    # 2026-12-11: SL = 1.5 x ATR(15m) spot, net delta 0.25 -> per qty. Target = 2R (1:2)
     atr15 = atr15 or spot * 0.0015
-    sl_q = round(min(max(0.25 * 1.5 * atr15, net_debit * 0.12), net_debit * 0.30), 2)
-    tp_q = round(min(0.25 * 2.5 * atr15, (gap - net_debit) * 0.6), 2)
-    if tp_q < net_debit * 0.15 or tp_q < sl_q * 1.3:     # dheema market / kharab R:R -> skip
+    sl_q = round(min(0.25 * 1.5 * atr15, net_debit * 0.40), 2)
+    tp_q = round(min(2 * sl_q, (gap - net_debit) * 0.6), 2)
+    if sl_q <= 0 or tp_q < sl_q * 1.5:     # spread ki max profit target ke laayak nahi -> skip
         return None
     lots = risk_lots(sl_q, lot)
     qty = lots * lot
@@ -494,23 +521,21 @@ def evaluate_strategies():
         elif last["Close"] < last["VWAP"] and prev["EMA9"] >= prev["EMA21"] and last["EMA9"] < last["EMA21"] and last["RSI"] < 45:
             msgs.append(enter_virtual_trade(led, "Strat_1_Scalping_5m", idx, "BUY PE", spots[idx], 15, 22, 35, k5))
 
-        # STRATEGY 2: Momentum Breakout (5m) - 2026-12-11 trend + range filter
-        # Trend: EMA20/EMA50 ki disha + EMA20 upar/neeche ja raha (3 candle). Range: candle >= 1.2x ATR,
-        # body >= 60% (taaqatwar close), BB chaudi ho rahi (squeeze/chop nahi). RSI 60-75 / 25-40.
-        # (Yahoo pe index volume 0 aata hai, isliye volume ki jagah range confirmation.)
-        p3 = df5.iloc[-5]
-        atr5 = float(last["ATR"]) if pd.notna(last["ATR"]) else spots[idx] * 0.0008
-        strong = (last["Range"] >= 1.2 * atr5 and last["Body"] >= 0.6 * last["Range"]
-                  and last["BB_Width"] > df5["BB_Width"].iloc[-22:-2].mean())
-        # SL/Target 5m ATR se (premium = spot x delta 0.5). SL 1.2xATR spot, T1 1.5R, T2 2.5R
-        sl2 = round(min(max(0.5 * 1.2 * atr5, spots[idx] * 0.0004), spots[idx] * 0.0012), 1)
-        tp1_2, tp2_2 = round(sl2 * 1.5, 1), round(sl2 * 2.5, 1)
-        up = last["EMA20"] > last["EMA50"] and last["EMA20"] > p3["EMA20"] and last["Close"] > last["VWAP"]
-        dn = last["EMA20"] < last["EMA50"] and last["EMA20"] < p3["EMA20"] and last["Close"] < last["VWAP"]
-        if strong and up and last["Close"] > last["Open"] and last["Close"] > last["BB_Upper"] and 60 < last["RSI"] < 75:
-            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY CE", spots[idx], sl2, tp1_2, tp2_2, k5))
-        elif strong and dn and last["Close"] < last["Open"] and last["Close"] < last["BB_Lower"] and 25 < last["RSI"] < 40:
-            msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY PE", spots[idx], sl2, tp1_2, tp2_2, k5))
+        # STRATEGY 2: Momentum (5m) - 2026-12-11 NAYA DESIGN (60 din backtest ke baad)
+        # Entry: MACD histogram zero cross (5m) + 5m Supertrend aur 15m Supertrend dono same disha
+        #        + price VWAP ke sahi taraf + EMA20/EMA50 trend. Volume use nahi (Yahoo pe 0).
+        # SL: 1.5 x ATR(5m) spot -> premium (delta 0.5). Target 1 = 1.5R (SL cost pe), Target 2 = 2.5R.
+        st15 = add_indicators(resample(df5, "15min")).iloc[-2]["ST_dir"]
+        h_now, h_prev = last["MACD"] - last["MACD_Signal"], prev["MACD"] - prev["MACD_Signal"]
+        if pd.notna(last["ATR"]):
+            sl2 = round(0.5 * min(max(1.5 * last["ATR"], spots[idx] * 0.0003), spots[idx] * 0.002), 1)
+            tp1_2, tp2_2 = round(sl2 * 1.5, 1), round(sl2 * 2.5, 1)
+            if (h_now > 0 >= h_prev and last["ST_dir"] == 1 and st15 == 1 and last["Close"] > last["VWAP"]
+                    and last["EMA20"] > last["EMA50"]):
+                msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY CE", spots[idx], sl2, tp1_2, tp2_2, k5))
+            elif (h_now < 0 <= h_prev and last["ST_dir"] == -1 and st15 == -1 and last["Close"] < last["VWAP"]
+                    and last["EMA20"] < last["EMA50"]):
+                msgs.append(enter_virtual_trade(led, "Strat_2_Momentum_5m", idx, "BUY PE", spots[idx], sl2, tp1_2, tp2_2, k5))
 
         # STRATEGY 3: Intraday Pullback (10m). FIX: candles 9:15 se align (offset 5min)
         df10 = add_indicators(resample(df5, "10min", "5min"))
@@ -538,15 +563,17 @@ def evaluate_strategies():
         if len(df15) >= 3:
             l15 = df15.iloc[-2]
             k15s = f"{idx}|{df15.index[-2]}"
-            # 2026-12-11: sirf saaf momentum - VWAP, MACD, RSI 55-70 / 30-45, aur candle body >= 0.5x ATR
+            # 2026-12-11 NAYA DESIGN: 15m Supertrend trend + ADX > 18 + EMA20 pullback ke baad
+            # wapas trend ki disha mein close (VWAP ke sahi taraf). SL 1.5xATR(15m), Target 2R.
+            q15 = df15.iloc[-3]
             atr15 = float(l15["ATR"]) if pd.notna(l15["ATR"]) else None
-            mom = atr15 is not None and l15["Body"] >= 0.5 * atr15
-            if (mom and l15["EMA20"] > l15["EMA50"] and l15["Close"] > l15["EMA20"] and l15["Close"] > l15["VWAP"]
-                    and l15["MACD"] > l15["MACD_Signal"] and 55 < l15["RSI"] < 70 and l15["Close"] > l15["Open"]):
-                msgs.append(enter_hedged_spread(led, idx, "BULLISH", spots[idx], k15s, atr15))
-            elif (mom and l15["EMA20"] < l15["EMA50"] and l15["Close"] < l15["EMA20"] and l15["Close"] < l15["VWAP"]
-                    and l15["MACD"] < l15["MACD_Signal"] and 30 < l15["RSI"] < 45 and l15["Close"] < l15["Open"]):
-                msgs.append(enter_hedged_spread(led, idx, "BEARISH", spots[idx], k15s, atr15))
+            if atr15 and l15["ADX"] > 18:
+                if (l15["ST_dir"] == 1 and q15["Low"] <= q15["EMA20"] and l15["Close"] > l15["EMA20"]
+                        and l15["Close"] > l15["Open"] and l15["Close"] > l15["VWAP"]):
+                    msgs.append(enter_hedged_spread(led, idx, "BULLISH", spots[idx], k15s, atr15))
+                elif (l15["ST_dir"] == -1 and q15["High"] >= q15["EMA20"] and l15["Close"] < l15["EMA20"]
+                        and l15["Close"] < l15["Open"] and l15["Close"] < l15["VWAP"]):
+                    msgs.append(enter_hedged_spread(led, idx, "BEARISH", spots[idx], k15s, atr15))
 
         # STRATEGY 6: Credit Spread (15m) - VWAP + EMA20 + RSI, sirf 9:45 AM - 2:00 PM
         if len(df15) >= 3 and dtime(9, 45) <= t <= dtime(14, 0):

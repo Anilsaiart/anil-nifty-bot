@@ -36,6 +36,8 @@ SL_STREAK_STOP = 2
 SL_STREAK_STRATS = ["Strat_2_Momentum_5m", "Strat_5_Hedged_Spread_15m"]
 # Barabar comparison: har trade ka risk (SL lagne par nuksan) ₹50,000 base ka 2%
 RISK_PER_TRADE = 1000.0
+# Ek-baar ka reset: ye tag badlo to agle start pe saare wallets ₹50,000 (history saaf). "" = band
+RESET_TAG = "2026-12-11 naya comparison"
 # Strategy 2 aur 5: opening ka shor (9:15-10:00) aur 2:45 ke baad nayi entry nahi
 ENTRY_WINDOW = {"Strat_2_Momentum_5m": ("10:00", "14:45"), "Strat_5_Hedged_Spread_15m": ("10:00", "14:45")}
 

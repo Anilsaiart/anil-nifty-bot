@@ -174,8 +174,20 @@ async def post_init(app):
     except Exception:  # noqa
         log.exception("menu set fail")
     await cloud.restore(app.bot)
-    P.save_ledger(P.load_ledger())
-    await cloud.backup(app.bot)
+    led = P.load_ledger()
+    reset_now = bool(getattr(C, "RESET_TAG", "")) and led.get("reset_tag") != C.RESET_TAG
+    if reset_now:   # ek-baar ka reset (config.RESET_TAG), /reset_all jaisa
+        if os.path.exists(C.LEDGER_FILE):
+            os.remove(C.LEDGER_FILE)
+        led = P.load_ledger()
+        led["reset_tag"] = C.RESET_TAG
+    P.save_ledger(led)
+    await cloud.backup(app.bot, force=reset_now)
+    if reset_now:
+        try:
+            await send(app, "🔄 <b>Saare 6 wallets reset: ₹50,000 each.</b>\nNaya comparison yahin se shuru.")
+        except Exception:  # noqa
+            log.exception("reset msg fail")
     try:
         await send(app, "\U0001F916 <b>Paper Trading Bot v2 Activated!</b>\n"
                         "Chhahon strategies \u20b950,000-\u20b950,000 virtual capital ke saath live. Sirf PAPER.")
